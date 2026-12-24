@@ -36,6 +36,7 @@ class Driver:
   location_ /GnssLocation? := null
   adapter_ /Adapter_
   logger_ /log.Logger
+  starter_ /Task? := null
   runner_ /Task? := null
 
   /**
@@ -61,7 +62,7 @@ class Driver:
     logger_ = logger
     adapter_ = Adapter_ reader writer logger
 
-    if auto-run: task --background:: run
+    if auto-run: starter_ = task --background:: run-when-available_
 
   time-to-first-fix -> Duration: return time-to-first-fix_
 
@@ -74,6 +75,20 @@ class Driver:
     latch := monitor.Latch
     waiters_.add latch
     return latch.get
+
+  /**
+  Calls $run until it succeeds.
+
+  Nobody could catch an error in the task that uses this function. The receiver might
+    not answer yet if it was turned on at the same time.
+  */
+  run-when-available_ -> none:
+    while true:
+      error := catch --unwind=(: it == io.Reader.UNEXPECTED-END-OF-READER):
+        run
+        return
+      logger_.warn "failed to start the receiver" --tags={"error": error}
+      sleep RETRY-DELAY_
 
   run:
     assert: not runner_
@@ -112,6 +127,9 @@ class Driver:
     adapter_.reset
 
   close:
+    if starter_:
+      starter_.cancel
+      starter_ = null
     if runner_:
       runner_.cancel
       runner_ = null

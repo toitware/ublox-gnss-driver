@@ -69,7 +69,11 @@ class Driver:
   location --blocking -> GnssLocation:
     latch := monitor.Latch
     waiters_.add latch
-    return latch.get
+    try:
+      return latch.get
+    finally:
+      // Without a fix nobody else removes the latch.
+      waiters_.remove latch
 
   run:
     assert: not runner_

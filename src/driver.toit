@@ -27,12 +27,15 @@ class Driver:
 
   static QUALITY-SAT-COUNT_ ::= 4
 
+  static RETRY-DELAY_ ::= Duration --s=1
+
   time-to-first-fix_ /Duration := Duration.ZERO
   waiters_ := []
 
   diagnostics_ /Diagnostics := Diagnostics --known-satellites=0 --satellites-in-view=0 --signal-quality=0.0 --time-to-first-fix=Duration.ZERO
   location_ /GnssLocation? := null
   adapter_ /Adapter_
+  logger_ /log.Logger
   runner_ /Task? := null
 
   /**
@@ -55,6 +58,7 @@ class Driver:
     if writer is not io.Writer:
       writer = io.Writer.adapt writer
 
+    logger_ = logger
     adapter_ = Adapter_ reader writer logger
 
     if auto-run: task --background:: run
@@ -77,13 +81,32 @@ class Driver:
     start-periodic-nav-packets_
     runner_ = task::
       while true:
-        message := adapter_.next-message
+        message := next-message_
         if message is ubx-message.NavStatus:
           process-nav-status_ message as ubx-message.NavStatus
         else if message is ubx-message.NavPvt:
           process-nav-pvt_ message as ubx-message.NavPvt
         else if message is ubx-message.NavSat:
           process-nav-sat_ message as ubx-message.NavSat
+
+  /**
+  Returns the next message of the receiver.
+
+  Reading can fail, for example because of a disturbance on the I2C bus. Nobody
+    could catch such an error, as this function runs in its own task. The function
+    thus tries again until the receiver answers.
+  */
+  next-message_ -> ubx-message.Message:
+    is-configured := true
+    while true:
+      error := catch --unwind=(: it == io.Reader.UNEXPECTED-END-OF-READER):
+        // The receiver forgets its configuration if it loses power.
+        if not is-configured: start-periodic-nav-packets_
+        is-configured = true
+        return adapter_.next-message
+      logger_.warn "failed to read from the receiver" --tags={"error": error}
+      is-configured = false
+      sleep RETRY-DELAY_
 
   reset:
     adapter_.reset

@@ -27,12 +27,16 @@ class Driver:
 
   static QUALITY-SAT-COUNT_ ::= 4
 
+  static RETRY-DELAY_ ::= Duration --s=1
+
   time-to-first-fix_ /Duration := Duration.ZERO
   waiters_ := []
 
   diagnostics_ /Diagnostics := Diagnostics --known-satellites=0 --satellites-in-view=0 --signal-quality=0.0 --time-to-first-fix=Duration.ZERO
   location_ /GnssLocation? := null
   adapter_ /Adapter_
+  logger_ /log.Logger
+  starter_ /Task? := null
   runner_ /Task? := null
 
   /**
@@ -55,9 +59,10 @@ class Driver:
     if writer is not io.Writer:
       writer = io.Writer.adapt writer
 
+    logger_ = logger
     adapter_ = Adapter_ reader writer logger
 
-    if auto-run: task --background:: run
+    if auto-run: starter_ = task --background:: run-when-available_
 
   time-to-first-fix -> Duration: return time-to-first-fix_
 
@@ -71,13 +76,27 @@ class Driver:
     waiters_.add latch
     return latch.get
 
+  /**
+  Calls $run until it succeeds.
+
+  Nobody could catch an error in the task that uses this function. The receiver might
+    not answer yet if it was turned on at the same time.
+  */
+  run-when-available_ -> none:
+    while true:
+      error := catch --unwind=(: it == io.Reader.UNEXPECTED-END-OF-READER):
+        run
+        return
+      logger_.warn "failed to start the receiver" --tags={"error": error}
+      sleep RETRY-DELAY_
+
   run:
     assert: not runner_
     adapter_.flush
     start-periodic-nav-packets_
     runner_ = task::
       while true:
-        message := adapter_.next-message
+        message := next-message_
         if message is ubx-message.NavStatus:
           process-nav-status_ message as ubx-message.NavStatus
         else if message is ubx-message.NavPvt:
@@ -85,10 +104,32 @@ class Driver:
         else if message is ubx-message.NavSat:
           process-nav-sat_ message as ubx-message.NavSat
 
+  /**
+  Returns the next message of the receiver.
+
+  Reading can fail, for example because of a disturbance on the I2C bus. Nobody
+    could catch such an error, as this function runs in its own task. The function
+    thus tries again until the receiver answers.
+  */
+  next-message_ -> ubx-message.Message:
+    is-configured := true
+    while true:
+      error := catch --unwind=(: it == io.Reader.UNEXPECTED-END-OF-READER):
+        // The receiver forgets its configuration if it loses power.
+        if not is-configured: start-periodic-nav-packets_
+        is-configured = true
+        return adapter_.next-message
+      logger_.warn "failed to read from the receiver" --tags={"error": error}
+      is-configured = false
+      sleep RETRY-DELAY_
+
   reset:
     adapter_.reset
 
   close:
+    if starter_:
+      starter_.cancel
+      starter_ = null
     if runner_:
       runner_.cancel
       runner_ = null
